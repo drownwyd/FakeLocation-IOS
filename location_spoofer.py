@@ -51,6 +51,12 @@ class LocationSpooferApp:
         self.stop_loc_btn = tk.Button(root, text="Parar/Resetar", command=self.stop_location, state=tk.DISABLED, bg="#f44336", fg="white")
         self.stop_loc_btn.pack(pady=5)
 
+        # Timer Section
+        self.timer_label = tk.Label(root, text="Tempo Decorrido: 00:00:00", font=("Arial", 10))
+        self.timer_label.pack(pady=5)
+        self.running = False
+        self.start_time = None
+
         # Log Area
         tk.Label(root, text="Log:").pack(anchor="w", padx=10)
         self.log_area = scrolledtext.ScrolledText(root, height=12, state='disabled')
@@ -121,6 +127,16 @@ class LocationSpooferApp:
         self.set_loc_btn.config(state=tk.NORMAL)
         self.stop_loc_btn.config(state=tk.NORMAL)
         self.connect_btn.config(state=tk.NORMAL)
+
+    def update_timer(self):
+        if self.running and self.start_time:
+            import time
+            elapsed = int(time.time() - self.start_time)
+            hours, remainder = divmod(elapsed, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            time_str = f"{hours:02}:{minutes:02}:{seconds:02}"
+            self.timer_label.config(text=f"Tempo Decorrido: {time_str}")
+            self.root.after(1000, self.update_timer)
 
     def set_location(self):
         try:
@@ -194,6 +210,12 @@ class LocationSpooferApp:
                     self.location_sim = LocationSimulation(self.dvt_client)
                     self.location_sim.set(lat, lon)
                     
+                    # Start Timer
+                    self.running = True
+                    self.start_time = time.time()
+                    self.update_timer()
+                    self.device_label.config(text="Status: RODANDO (Falsa Localização)", fg="blue")
+                    
                     self.log("Localização enviada via DVT (iOS 17+) com Sucesso!")
                     return
 
@@ -207,60 +229,76 @@ class LocationSpooferApp:
 
     def stop_location(self):
         self.log("Parando simulação...")
+        
+        # Stop Timer
+        self.running = False
+        self.timer_label.config(text="Tempo Decorrido: 00:00:00")
+        device_name = self.lockdown.all_values.get("DeviceName", "Unknown Device") if self.lockdown else "Unknown"
+        self.device_label.config(text=f"Conectado: {device_name}", fg="green")
+
         try:
             from pymobiledevice3.lockdown import create_using_usbmux
             lockdown = create_using_usbmux(serial=self.lockdown.identifier if self.lockdown else None)
             
             service = DtSimulateLocation(lockdown)
             service.clear()
-            self.log("Simulação parada via Biblioteca Python.")
+            self.log("Simulação parada via Biblioteca Python (Padrão).")
         except Exception as e:
             self.log(f"Falha via lib Python padrão: {e}")
             
             try:
                 self.log("Tentando parar via DVT (iOS 17+)...")
+                
                 # Native Python implementation for iOS 17+ DVT
                 from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid
                 from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
                 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
+                import time
                 
-                # Use existing connection if available
-                if hasattr(self, 'dvt_client') and self.dvt_client:
-                     try:
-                        self.log("Usando conexão DVT existente para parar simulação...")
-                        LocationSimulation(self.dvt_client).clear()
-                        self.dvt_client.close()
-                        self.dvt_client = None
-                        self.log("Simulação parada via DVT (existente) com Sucesso!")
-                        return
-                     except Exception as e_exist:
-                        self.log(f"Erro ao usar conexão existente: {e_exist}. Tentando nova...")
-                        self.dvt_client = None
+                # STRATEGY: Keep Alive.
+                # Don't close the connection. Just send the Stop command.
+                # Closing the socket might be confusing locationd.
 
-                # If we are here, set_location might have started it, or not.
-                # Let's try to find device first.
-                udid = self.lockdown.identifier if self.lockdown else ""
+                if hasattr(self, 'location_sim') and self.location_sim and hasattr(self, 'dvt_client') and self.dvt_client:
+                     try:
+                        self.log("Enviando comando de PARAR na conexão ativa...")
+                        self.location_sim.clear()
+                        self.log("Comando enviado. A conexão será mantida para estabilidade.")
+                        # Do NOT close self.dvt_client
+                        self.log("Reset realizado.")
+                        return
+                     except Exception as e_sim:
+                        self.log(f"Erro ao limpar na conexão ativa: {e_sim}")
+                        # If failed, maybe connection is dead. fall through to new connection.
+                        self.dvt_client = None
+                        self.location_sim = None
+
+                # If no active connection, establish one just to stop.
+                self.log("Conexão inativa. Criando nova para parar...")
                 
+                udid = self.lockdown.identifier if self.lockdown else ""
                 rsd = get_tunneld_device_by_udid(udid)
                 if not rsd:
-                     # Auto-start tunneld if not found?
-                     self.log("Tunnel não encontrado para parar. Tentando iniciar...")
+                     self.log("Tunnel não encontrado. Reiniciando...")
                      import subprocess
                      import sys
                      subprocess.Popen([sys.executable, "-m", "pymobiledevice3", "remote", "tunneld"], 
                                      creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-                     import time
                      time.sleep(5)
                      rsd = get_tunneld_device_by_udid(udid)
                 
                 if not rsd:
-                    self.log("Erro: Dispositivo não encontrado no túnel RSD. Não foi possível parar.")
+                    self.log("Erro: Dispositivo não encontrado no túnel RSD.")
                     return
 
-                # Connect temporarily just to stop
-                with DvtSecureSocketProxyService(rsd) as dvt:
-                    LocationSimulation(dvt).clear()
-                self.log("Simulação parada via DVT (nova conexão) com Sucesso!")
+                # Create persistent client even for stop
+                self.dvt_client = DvtSecureSocketProxyService(rsd)
+                self.dvt_client.perform_handshake()
+                self.location_sim = LocationSimulation(self.dvt_client)
+                self.location_sim.clear()
+                
+                self.log("Reset realizado (nova conexão mantida).")
+
             except Exception as e2:
                 self.log(f"Erro ao parar simulação via DVT: {e2}")
                 messagebox.showerror("Erro", f"Falha ao parar simulação: {e2}")
